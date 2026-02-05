@@ -1,0 +1,129 @@
+services:
+  app:
+    build:
+      context: .
+      dockerfile: docker/php/Dockerfile
+    image: rag-platform-php:8.4
+    restart: unless-stopped
+    environment: &app-env
+      APP_ENV: production
+      APP_DEBUG: "false"
+      APP_KEY: ${APP_KEY}
+      APP_URL: ${APP_URL:-http://localhost}
+      LOG_CHANNEL: stack
+      LOG_LEVEL: info
+
+      DB_CONNECTION: mysql
+      DB_HOST: mysql
+      DB_PORT: 3306
+      DB_DATABASE: ${MYSQL_DATABASE:-rag_core}
+      DB_USERNAME: ${MYSQL_APP_USER:-rag}
+      DB_PASSWORD: ${MYSQL_APP_PASSWORD:-rag_password}
+
+      VECTORS_DB_HOST: postgres
+      VECTORS_DB_PORT: 5432
+      VECTORS_DB_DATABASE: ${VECTORS_DB_DATABASE:-rag_vectors}
+      VECTORS_DB_USERNAME: ${VECTORS_DB_USERNAME:-postgres}
+      VECTORS_DB_PASSWORD: ${VECTORS_DB_PASSWORD:-postgres}
+      VECTORS_DB_SCHEMA: ${VECTORS_DB_SCHEMA:-public}
+      VECTORS_DB_SSLMODE: ${VECTORS_DB_SSLMODE:-prefer}
+      VECTORS_DB_VECTOR_DIMENSION: ${VECTORS_DB_VECTOR_DIMENSION:-1536}
+
+      QUEUE_CONNECTION: redis
+      CACHE_STORE: redis
+      REDIS_CLIENT: phpredis
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+
+    volumes:
+      - app_storage:/var/www/html/storage
+    depends_on:
+      mysql:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  queue:
+    image: rag-platform-php:8.4
+    restart: unless-stopped
+    command: ["supervisord", "-n", "-c", "/etc/supervisor/supervisord.conf"]
+    environment: *app-env
+    volumes:
+      - app_storage:/var/www/html/storage
+    depends_on:
+      mysql:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  nginx:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    ports:
+      - "${APP_PORT:-8080}:80"
+    volumes:
+      - ./docker/nginx/default.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      - app
+
+  mysql:
+    image: mysql:8.4
+    restart: unless-stopped
+    environment:
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-rag_core}
+      MYSQL_USER: ${MYSQL_APP_USER:-rag}
+      MYSQL_PASSWORD: ${MYSQL_APP_PASSWORD:-rag_password}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-root_password}
+    command:
+      - --default-authentication-plugin=caching_sha2_password
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u root -p$$MYSQL_ROOT_PASSWORD --silent"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    volumes:
+      - mysql_data:/var/lib/mysql
+
+  postgres:
+    image: pgvector/pgvector:pg16
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${VECTORS_DB_DATABASE:-rag_vectors}
+      POSTGRES_USER: ${VECTORS_DB_USERNAME:-postgres}
+      POSTGRES_PASSWORD: ${VECTORS_DB_PASSWORD:-postgres}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./docker/postgres/init/01-pgvector.sql:/docker-entrypoint-initdb.d/01-pgvector.sql:ro
+
+  redis:
+    image: redis:7.2-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--save", "60", "1", "--loglevel", "warning"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    volumes:
+      - redis_data:/data
+
+volumes:
+  app_storage:
+  mysql_data:
+  postgres_data:
+  redis_data:
