@@ -111,6 +111,7 @@ return [
             'prefix_indexes' => true,
             'search_path' => env('VECTORS_DB_SCHEMA', env('EMBEDDINGS_DB_SCHEMA')),
             'sslmode' => env('VECTORS_DB_SSLMODE', env('EMBEDDINGS_DB_SSLMODE')),
+            'vector_dimension' => env('VECTORS_DB_VECTOR_DIMENSION', env('EMBEDDINGS_DB_VECTOR_DIMENSION')),
         ],
 
         'sqlsrv' => [
