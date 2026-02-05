@@ -59,13 +59,9 @@ final class ProcessDocumentJob implements ShouldQueue, ShouldBeUnique
 
         $document = $core->table('documents')
             ->where('id', $this->documentId)
-            ->first(['id', 'path', 'status']);
+            ->first(['id', 'path']);
 
         if ($document === null) {
-            return;
-        }
-
-        if ((string) $document->status === 'processing') {
             return;
         }
 
