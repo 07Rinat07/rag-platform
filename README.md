@@ -1,59 +1,243 @@
-<p align="center"><a href="https://laravel.com" target="_blank"><img src="https://raw.githubusercontent.com/laravel/art/master/logo-lockup/5%20SVG/2%20CMYK/1%20Full%20Color/laravel-logolockup-cmyk-red.svg" width="400" alt="Laravel Logo"></a></p>
+# RAG Platform Backend
 
-<p align="center">
-<a href="https://github.com/laravel/framework/actions"><img src="https://github.com/laravel/framework/workflows/tests/badge.svg" alt="Build Status"></a>
-<a href="https://packagist.org/packages/laravel/framework"><img src="https://img.shields.io/packagist/dt/laravel/framework" alt="Total Downloads"></a>
-<a href="https://packagist.org/packages/laravel/framework"><img src="https://img.shields.io/packagist/v/laravel/framework" alt="Latest Stable Version"></a>
-<a href="https://packagist.org/packages/laravel/framework"><img src="https://img.shields.io/packagist/l/laravel/framework" alt="License"></a>
-</p>
+Бэкенд для асинхронной обработки документов и ответов через retrieval-augmented generation (RAG).
 
-## About Laravel
+## Назначение
 
-Laravel is a web application framework with expressive, elegant syntax. We believe development must be an enjoyable and creative experience to be truly fulfilling. Laravel takes the pain out of development by easing common tasks used in many web projects, such as:
+Сервис решает две задачи:
 
-- [Simple, fast routing engine](https://laravel.com/docs/routing).
-- [Powerful dependency injection container](https://laravel.com/docs/container).
-- Multiple back-ends for [session](https://laravel.com/docs/session) and [cache](https://laravel.com/docs/cache) storage.
-- Expressive, intuitive [database ORM](https://laravel.com/docs/eloquent).
-- Database agnostic [schema migrations](https://laravel.com/docs/migrations).
-- [Robust background job processing](https://laravel.com/docs/queues).
-- [Real-time event broadcasting](https://laravel.com/docs/broadcasting).
+- прием и обработка документов (разбиение на чанки, генерация эмбеддингов, индексация);
+- ответы на вопросы с опорой на релевантные фрагменты документов.
 
-Laravel is accessible, powerful, and provides tools required for large, robust applications.
+## Технологический стек
 
-## Learning Laravel
+- PHP 8.4, Laravel 12
+- MySQL 8 (основные сущности и метаданные очередей)
+- PostgreSQL 16 + pgvector (векторы и поиск похожих фрагментов)
+- Redis (очереди и кэш ответов)
+- Nginx + PHP-FPM
+- Supervisor (воркеры очередей)
+- OpenAI API через Laravel HTTP Client (без SDK)
+- L5 Swagger (OpenAPI-документация)
 
-Laravel has the most extensive and thorough [documentation](https://laravel.com/docs) and video tutorial library of all modern web application frameworks, making it a breeze to get started with the framework. You can also check out [Laravel Learn](https://laravel.com/learn), where you will be guided through building a modern Laravel application.
+## Архитектура
 
-If you don't feel like reading, [Laracasts](https://laracasts.com) can help. Laracasts contains thousands of video tutorials on a range of topics including Laravel, modern PHP, unit testing, and JavaScript. Boost your skills by digging into our comprehensive video library.
+Код разделен по слоям:
 
-## Laravel Sponsors
+- `app/Domain` — контракты и value objects;
+- `app/Application` — application services и use-case логика;
+- `app/Infrastructure` — внешние адаптеры (OpenAI, pgvector, queue jobs);
+- `app/Http` — API-контроллеры и middleware.
 
-We would like to extend our thanks to the following sponsors for funding Laravel development. If you are interested in becoming a sponsor, please visit the [Laravel Partners program](https://partners.laravel.com).
+Ключевые зависимости инвертированы через интерфейсы:
 
-### Premium Partners
+- `AIClientInterface` -> `OpenAIClient`
+- `EmbeddingRepositoryInterface` -> `PgVectorEmbeddingRepository`
 
-- **[Vehikl](https://vehikl.com)**
-- **[Tighten Co.](https://tighten.co)**
-- **[Kirschbaum Development Group](https://kirschbaumdevelopment.com)**
-- **[64 Robots](https://64robots.com)**
-- **[Curotec](https://www.curotec.com/services/technologies/laravel)**
-- **[DevSquad](https://devsquad.com/hire-laravel-developers)**
-- **[Redberry](https://redberry.international/laravel-development)**
-- **[Active Logic](https://activelogic.com)**
+Привязки находятся в `app/Providers/AppServiceProvider.php`.
 
-## Contributing
+## Хранилища и схема данных
 
-Thank you for considering contributing to the Laravel framework! The contribution guide can be found in the [Laravel documentation](https://laravel.com/docs/contributions).
+### MySQL (default connection)
 
-## Code of Conduct
+- `documents`: `id`, `title`, `path`, `status`, `error`, timestamps
+- `document_chunks`: `id`, `document_id`, `position`, `content`, timestamps
+- уникальность чанка: `(document_id, position)`
 
-In order to ensure that the Laravel community is welcoming to all, please review and abide by the [Code of Conduct](https://laravel.com/docs/contributions#code-of-conduct).
+Жизненный цикл документа: `queued` -> `processing` -> `ready` или `failed`.
 
-## Security Vulnerabilities
+### PostgreSQL (connection `vectors`)
 
-If you discover a security vulnerability within Laravel, please send an e-mail to Taylor Otwell via [taylor@laravel.com](mailto:taylor@laravel.com). All security vulnerabilities will be promptly addressed.
+Таблица `embeddings`:
 
-## License
+- `id` (bigserial primary key)
+- `document_id` (bigint)
+- `chunk_id` (bigint unique)
+- `dim` (smallint)
+- `embedding` (`vector(<dimension>)`)
+- timestamps
 
-The Laravel framework is open-sourced software licensed under the [MIT license](https://opensource.org/licenses/MIT).
+Индексы:
+
+- HNSW по `embedding` с `vector_cosine_ops`
+- btree по `document_id`
+
+## Поток обработки документа
+
+1. `POST /api/v1/documents` сохраняет файл и создает запись в `documents` со статусом `queued`.
+2. `ProcessDocumentJob` переводит документ в `processing`, читает файл, режет текст на чанки, выполняет upsert в `document_chunks`.
+3. Для документа удаляются старые записи `embeddings` в PostgreSQL.
+4. Создается batch из `GenerateEmbeddingForChunkJob` (очередь `embeddings`).
+5. Каждый job получает эмбеддинг через `AIClientInterface` и делает upsert по `chunk_id`.
+6. Batch завершает документ статусом `ready` или `failed` (с текстом ошибки).
+
+## Поток RAG-запроса
+
+Реализован в `app/Application/Services/RagAnswerService.php`:
+
+1. валидация входа;
+2. проверка кэша Redis;
+3. генерация эмбеддинга вопроса;
+4. `searchTopK` по cosine similarity (опционально с фильтрацией по `document_id`);
+5. загрузка контента чанков из MySQL и сборка контекста;
+6. chat completion;
+7. кэширование ответа на короткий TTL.
+
+## API
+
+Базовый префикс: `/api/v1`
+
+| Метод | Путь | Назначение |
+| --- | --- | --- |
+| `POST` | `/documents` | Загрузка файла и постановка в очередь обработки |
+| `GET` | `/documents/{id}/status` | Получение статуса обработки документа |
+| `POST` | `/chat/query` | RAG-запрос к документам |
+
+Коды ответов:
+
+- `POST /documents`: `202`, `422`
+- `GET /documents/{id}/status`: `200`, `404`, `422`
+- `POST /chat/query`: `200`, `422`
+
+## OpenAPI / Swagger
+
+Интеграция реализована через `darkaonline/l5-swagger`.
+
+- аннотации: `app/OpenApi/V1Documentation.php`
+- конфигурация: `config/l5-swagger.php`
+- UI: `/api/documentation`
+
+Генерация спецификации:
+
+```bash
+php artisan l5-swagger:generate
+# или
+composer swagger:generate
+```
+
+## Переменные окружения
+
+Основные группы:
+
+- Core DB: `DB_*`
+- Vector DB: `VECTORS_DB_*` (есть fallback на `EMBEDDINGS_DB_*`)
+- OpenAI: `OPENAI_*`
+- RAG: `RAG_*`
+- Queue/Cache: `QUEUE_CONNECTION`, `REDIS_*`, `CACHE_STORE`
+- Swagger: `L5_SWAGGER_*`
+
+Полный перечень — в `.env.example`.
+
+## Установка и запуск локально
+
+Требования:
+
+- PHP 8.4+
+- Composer 2+
+- MySQL 8+
+- PostgreSQL 16+ с расширением pgvector
+- Redis 7+
+
+Подготовка:
+
+```bash
+cp .env.example .env
+composer install
+php artisan key:generate
+```
+
+В PostgreSQL должен быть включен pgvector:
+
+```sql
+CREATE EXTENSION IF NOT EXISTS vector;
+```
+
+Миграции (MySQL + vectors connection):
+
+```bash
+php artisan migrate --force
+```
+
+Запуск API и воркера:
+
+```bash
+php artisan serve --host=0.0.0.0 --port=8000
+php artisan queue:work redis --queue=documents,embeddings --sleep=1 --tries=3 --timeout=120
+```
+
+## Запуск в Docker
+
+Подготовка:
+
+```bash
+cp .env.example .env
+```
+
+Укажите `APP_KEY` в `.env` (формат `base64:...`), затем:
+
+```bash
+docker compose up -d --build
+docker compose exec app php artisan migrate --force
+docker compose exec app php artisan l5-swagger:generate
+```
+
+Проверка:
+
+- API: `http://localhost:${APP_PORT:-8080}/api/v1/...`
+- Swagger UI: `http://localhost:${APP_PORT:-8080}/api/documentation`
+- health endpoint: `http://localhost:${APP_PORT:-8080}/up`
+
+Операционные команды:
+
+```bash
+docker compose ps
+docker compose logs -f app queue nginx
+docker compose exec app php artisan test
+docker compose down
+```
+
+## Очереди и масштабирование
+
+- backend очередей: Redis (`QUEUE_CONNECTION=redis`);
+- очереди: `documents` и `embeddings`;
+- fan-out/fan-in реализован через Laravel batch processing;
+- в Docker `queue` контейнер запускает workers через Supervisor (`docker/supervisor/queue-worker.conf`).
+
+Горизонтальное масштабирование:
+
+- увеличивать число workers для `embeddings`;
+- держать ограниченную конкуренцию для `documents` (CPU/IO bound задачи);
+- разделять HTTP runtime и queue runtime.
+
+## Тестирование
+
+Набор тестов:
+
+- feature: загрузка документа, статус, RAG endpoint;
+- unit: `RagAnswerService`;
+- test doubles: `tests/Fakes/FakeAIClient.php`, `tests/Fakes/FakeEmbeddingRepository.php`.
+
+Тесты не делают внешних API-вызовов и выполняются детерминированно.
+
+Запуск локально:
+
+```bash
+php artisan test
+```
+
+Запуск в Docker:
+
+```bash
+docker compose exec app php artisan test
+```
+
+## Логирование API-запросов
+
+`ApiRequestLoggingMiddleware` логирует:
+
+- HTTP-метод;
+- путь;
+- IP клиента;
+- время выполнения (мс).
+
+Middleware подключен к API в `bootstrap/app.php`.
