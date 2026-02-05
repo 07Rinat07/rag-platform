@@ -14,4 +14,13 @@ return [
         'retries' => (int) env('OPENAI_RETRIES', 2),
         'retry_sleep_ms' => (int) env('OPENAI_RETRY_SLEEP_MS', 250),
     ],
+    'rag' => [
+        'top_k' => (int) env('RAG_TOP_K', 5),
+        'cache_ttl_seconds' => (int) env('RAG_CACHE_TTL_SECONDS', 120),
+        'max_context_chars' => (int) env('RAG_MAX_CONTEXT_CHARS', 12000),
+        'system_prompt' => env(
+            'RAG_SYSTEM_PROMPT',
+            'You are a helpful assistant. Answer using the provided context. If context is insufficient, say so clearly.'
+        ),
+    ],
 ];
